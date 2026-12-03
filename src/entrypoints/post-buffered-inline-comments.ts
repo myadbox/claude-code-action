@@ -1,4 +1,3 @@
-#!/usr/bin/env bun
 /**
  * Reads buffered inline-comment calls from /tmp/inline-comments-buffer.jsonl,
  * classifies each as "real review" vs "test/probe" using Haiku, and posts
@@ -9,9 +8,12 @@
  * preserves backward compatibility — before this change, all unconfirmed
  * calls posted immediately.
  */
-import { readFileSync, existsSync } from "fs";
+import * as core from "@actions/core";
+import { existsSync, readFileSync } from "fs";
 import { createOctokit } from "../github/api/client";
+import { isEntityContext, type GitHubContext } from "../github/context";
 import { redactSecrets } from "../github/utils/sanitizer";
+import { getActionInput } from "./collect-inputs";
 
 const BUFFER_PATH = "/tmp/inline-comments-buffer.jsonl";
 const SUMMARY_PATH = "/tmp/inline-review-summary.md";
@@ -45,10 +47,11 @@ Comments:
 `;
 
 async function classifyComments(bodies: string[]): Promise<boolean[] | null> {
-  const apiKey = process.env.ANTHROPIC_API_KEY;
+  // Not from the environment, where it can be a key for another ANTHROPIC_BASE_URL.
+  const apiKey = getActionInput("anthropic_api_key");
   if (!apiKey) {
     console.log(
-      "ANTHROPIC_API_KEY not set — skipping classification, posting all unconfirmed comments",
+      "anthropic_api_key not set — skipping classification, posting all unconfirmed comments",
     );
     return null;
   }
@@ -145,60 +148,45 @@ async function postComment(
   }
 }
 
+type Octokit = ReturnType<typeof createOctokit>["rest"];
+
+const readSummary = (summaryPath: string): string =>
+  existsSync(summaryPath)
+    ? redactSecrets(readFileSync(summaryPath, "utf8").trim())
+    : "";
+
 /**
- * Submit all comments as a single GitHub Pull Request Review. This produces
- * one notification instead of N separate notifications for each comment, and
- * groups them under one collapsible review header in the timeline. Falls back
- * to posting individual comments if the batch review fails (e.g. when a
- * comment targets an invalid path or line).
- *
- * If /tmp/inline-review-summary.md exists, its contents become the review's
- * top-level body (the summary shown above all inline comments).
+ * Submits the comments as one PR review (one notification, grouped in the
+ * timeline) with the summary file as its body. Falls back to individual
+ * comments when GitHub rejects the batch, e.g. for an invalid path or line.
  */
 async function postCommentsAsReview(
-  octokit: ReturnType<typeof createOctokit>["rest"],
+  octokit: Octokit,
   owner: string,
   repo: string,
   pull_number: number,
   headSha: string,
   comments: BufferedComment[],
+  summary: string,
 ): Promise<number> {
-  const reviewComments = comments.map((c) => {
-    const comment: {
-      path: string;
-      body: string;
-      side?: "LEFT" | "RIGHT";
-      line?: number;
-      start_line?: number;
-      start_side?: "LEFT" | "RIGHT";
-    } = {
-      path: c.path,
-      body: c.body,
-      side: c.side || "RIGHT",
-    };
-    if (c.startLine) {
-      comment.start_line = c.startLine;
-      comment.start_side = c.side || "RIGHT";
-      comment.line = c.line;
-    } else {
-      comment.line = c.line;
-    }
-    return comment;
-  });
-
-  let body = "";
-  if (existsSync(SUMMARY_PATH)) {
-    body = readFileSync(SUMMARY_PATH, "utf8").trim();
-  }
+  const reviewComments = comments.map((c) => ({
+    path: c.path,
+    body: redactSecrets(c.body),
+    side: c.side || "RIGHT",
+    line: c.line,
+    ...(c.startLine
+      ? { start_line: c.startLine, start_side: c.side || "RIGHT" }
+      : {}),
+  }));
 
   try {
-    await octokit.rest.pulls.createReview({
+    await octokit.pulls.createReview({
       owner,
       repo,
       pull_number,
       commit_id: headSha,
       event: "COMMENT",
-      body,
+      body: summary,
       comments: reviewComments,
     });
     console.log(
@@ -220,15 +208,26 @@ async function postCommentsAsReview(
   }
 }
 
-async function postSummaryOnlyReview(
-  octokit: ReturnType<typeof createOctokit>["rest"],
-  owner: string,
-  repo: string,
-  pull_number: number,
-  body: string,
+async function maybePostSummaryOnly(
+  context: GitHubContext,
+  githubToken: string,
+  summaryPath: string,
 ): Promise<void> {
-  const pr = await octokit.pulls.get({ owner, repo, pull_number });
+  const body = readSummary(summaryPath);
+  if (!body) return;
+
+  if (!isEntityContext(context) || !context.isPR) {
+    core.warning(
+      "The event is not for a pull request — cannot post the review summary",
+    );
+    return;
+  }
+  const { owner, repo } = context.repository;
+  const pull_number = context.entityNumber;
+  const octokit = createOctokit(githubToken).rest;
+
   try {
+    const pr = await octokit.pulls.get({ owner, repo, pull_number });
     await octokit.pulls.createReview({
       owner,
       repo,
@@ -245,39 +244,26 @@ async function postSummaryOnlyReview(
   }
 }
 
-async function maybePostSummaryOnly(): Promise<void> {
-  if (!existsSync(SUMMARY_PATH)) return;
-  const body = readFileSync(SUMMARY_PATH, "utf8").trim();
-  if (!body) return;
+export async function postBufferedInlineComments({
+  context,
+  githubToken,
+  bufferPath = BUFFER_PATH,
+  summaryPath = SUMMARY_PATH,
+}: {
+  context: GitHubContext;
+  githubToken: string;
+  bufferPath?: string;
+  summaryPath?: string;
+}): Promise<void> {
+  const postSummaryOnly = () =>
+    maybePostSummaryOnly(context, githubToken, summaryPath);
 
-  const githubToken = process.env.GITHUB_TOKEN;
-  const owner = process.env.REPO_OWNER;
-  const repo = process.env.REPO_NAME;
-  const prNumber = process.env.PR_NUMBER;
-  if (!githubToken || !owner || !repo || !prNumber) {
-    console.log(
-      "::warning::Summary file present but missing GITHUB_TOKEN/REPO_OWNER/REPO_NAME/PR_NUMBER — cannot post summary",
-    );
-    return;
-  }
-
-  const octokit = createOctokit(githubToken).rest;
-  await postSummaryOnlyReview(
-    octokit,
-    owner,
-    repo,
-    parseInt(prNumber, 10),
-    body,
-  );
-}
-
-async function main() {
   let raw: string;
   try {
-    raw = readFileSync(BUFFER_PATH, "utf8");
+    raw = readFileSync(bufferPath, "utf8");
   } catch {
     console.log("No buffered inline comments");
-    await maybePostSummaryOnly();
+    await postSummaryOnly();
     return;
   }
 
@@ -288,23 +274,19 @@ async function main() {
 
   if (comments.length === 0) {
     console.log("No buffered inline comments");
-    await maybePostSummaryOnly();
+    await postSummaryOnly();
     return;
   }
 
   console.log(`Found ${comments.length} buffered inline comment(s)`);
 
-  const githubToken = process.env.GITHUB_TOKEN;
-  const owner = process.env.REPO_OWNER;
-  const repo = process.env.REPO_NAME;
-  const prNumber = process.env.PR_NUMBER;
-
-  if (!githubToken || !owner || !repo || !prNumber) {
-    console.log(
-      "::warning::Missing GITHUB_TOKEN/REPO_OWNER/REPO_NAME/PR_NUMBER — cannot post buffered comments",
+  if (!isEntityContext(context) || !context.isPR) {
+    core.warning(
+      "The event is not for a pull request — cannot post buffered comments",
     );
     return;
   }
+  const { owner, repo } = context.repository;
 
   // Partition: confirmed=false are never posted; the rest are candidates
   const neverPost = comments.filter((c) => c.confirmed === false);
@@ -315,7 +297,7 @@ async function main() {
   }
 
   if (candidates.length === 0) {
-    await maybePostSummaryOnly();
+    await postSummaryOnly();
     return;
   }
 
@@ -329,30 +311,28 @@ async function main() {
     verdicts === null ? [] : candidates.filter((_, i) => verdicts[i] === false);
 
   if (filtered.length > 0) {
-    console.log(
-      `::warning::${filtered.length} buffered comment(s) classified as test/probe — NOT posted:`,
+    core.warning(
+      `${filtered.length} buffered comment(s) classified as test/probe — NOT posted:`,
     );
     for (const c of filtered) {
-      console.log(`  [${c.path}:${c.line}] ${c.body.slice(0, 120)}`);
+      console.log(
+        `  [${c.path}:${c.line}] ${redactSecrets(c.body).slice(0, 120)}`,
+      );
     }
   }
 
   if (toPost.length === 0) {
     console.log("No real comments to post");
-    await maybePostSummaryOnly();
+    await postSummaryOnly();
     return;
   }
 
   const octokit = createOctokit(githubToken).rest;
-  const pull_number = parseInt(prNumber, 10);
+  const pull_number = context.entityNumber;
   const pr = await octokit.pulls.get({ owner, repo, pull_number });
   const headSha = pr.data.head.sha;
 
   console.log(`Posting ${toPost.length} classified-as-real comment(s)`);
-
-  // Batch all comments into a single PR review submission. This produces
-  // one notification and a cohesive review in GitHub's timeline instead of
-  // separate per-comment notifications.
   const posted = await postCommentsAsReview(
     octokit,
     owner,
@@ -360,11 +340,7 @@ async function main() {
     pull_number,
     headSha,
     toPost,
+    readSummary(summaryPath),
   );
   console.log(`Posted ${posted}/${toPost.length}`);
 }
-
-main().catch((e) => {
-  console.error("post-buffered-inline-comments failed:", e);
-  process.exit(1);
-});
